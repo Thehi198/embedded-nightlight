@@ -1,12 +1,12 @@
-# Nightlight: Event-Driven Ambient Light Controller on STM32F446RE
-
-**Demo video:** [docs/demo.mp4](docs/demo.mp4) 
+# Nightlight: FreeRTOS Ambient Light Controller on STM32F446RE
 
 ## Overview
 
-This nightlight measures room darkness with a photoresistor and fades in red, yellow, and green LEDs in three stages as the room gets darker. It is fully event-driven on an STM32F446RE. A single interrupt callback converts each sampling window to photoresistor resistance, maps it to a normalized darkness value, and updates three 16-bit PWM channels, while the main loop sleeps on `__WFI()`. A DAC self-test verifies the ADC signal path using on board traces.
+This nightlight measures room darkness with a photoresistor and fades in a red LED as the room gets darker. It runs on an STM32F446RE under FreeRTOS. Hardware (TIM2, ADC1, DMA) samples the sensor with no CPU involvement; three tasks average each sampling window, convert it to an LED brightness on a 16-bit PWM channel, and report the state over the ST-Link serial port. A DAC self-test verifies the ADC signal path at every boot using on-board traces.
 
-**Demo video:** [docs/demo.mp4](docs/demo.mp4) 
+The original bare-metal version (three LEDs, all processing in one interrupt callback) is in the git history before the FreeRTOS port. The demo video [docs/demo.mp4](docs/demo.mp4) and [docs/Schematic.png](docs/Schematic.png) show that version.
+
+> **Status:** the FreeRTOS port builds cleanly but has not yet been run on the board.
 
 ## Circuit
 
@@ -18,10 +18,10 @@ This nightlight measures room darkness with a photoresistor and fades in red, ye
 |:-|:-|:-|
 | LDR1 | Photoresistor | Characterized below |
 | R1 | Divider resistor | 15 kΩ |
-| R2, R3, R4 | LED series resistors | 330 Ω |
-| LED1 | Stage 1 LED | Red |
-| LED2 | Stage 2 LED | Yellow |
-| LED3 | Stage 3 LED | Green |
+| R2 | LED series resistor | 330 Ω |
+| LED1 | LED | Red |
+
+The schematic above still shows the original three-LED build. The FreeRTOS version uses only the LED on PA6; PA7 and PB0 are no longer driven.
 
 ### Pin map
 
@@ -29,9 +29,8 @@ This nightlight measures room darkness with a photoresistor and fades in red, ye
 |:-|:-|:-|:-|
 | Sensor | PA0 | A0 (CN8) | ADC1_IN0 |
 | Self-test loopback | PA4 | A2 (CN8), unconnected | DAC_OUT1 / ADC1_IN4 |
-| LED stage 1 | PA6 | D12 (CN5) | TIM3_CH1, AF2 |
-| LED stage 2 | PA7 | D11 (CN5) | TIM3_CH2, AF2 |
-| LED stage 3 | PB0 | A3 (CN8) | TIM3_CH3, AF2 |
+| Red LED | PA6 | D12 (CN5) | TIM3_CH1, AF2 |
+| Telemetry TX / RX | PA2 / PA3 | ST-Link virtual COM port | USART2, AF7, 115200 8N1 |
 | Sensor supply | 3V3 | CN6 | |
 | Ground | GND | CN6 | |
 
@@ -62,16 +61,57 @@ Because $\ln R$ is linear in $\ln L$, and light intensity is roughly logarithmic
 
 ## System Architecture
 
-![Architecture diagram](docs/architecture.png)
+```
+ TIM2 ──TRGO──▶ ADC1 ──▶ DMA2 (120-sample circular buffer)
+ 1.2 kHz                   │ half / full interrupt, every 50 ms
+                           │ task notification (one bit per half)
+                           ▼
+                    ┌──────────────┐  sample queue   ┌──────────────┐
+                    │ acquire task │ ───────────────▶│ control task │──▶ TIM3 CH1 PWM ──▶ LED
+                    │ priority 3   │  (4 × window    │ priority 2   │
+                    └──────────────┘     mean)       └──────┬───────┘
+                                                            │ state mailbox (overwrite)
+                                                            ▼
+                                                    ┌────────────────┐  UART mutex
+                                                    │ telemetry task │ ───────────▶ USART2
+                                                    │ priority 1     │
+                                                    │ every 500 ms   │
+                                                    └────────────────┘
+```
+
+The bare-metal diagram is kept at [docs/architecture.png](docs/architecture.png).
 
 ### Data flow
 
-1. **TIM2** counts at 1 MHz effective and overflows every 833 µs. Each update event drives TRGO, which starts one ADC conversion in hardware.
-2. **ADC1** converts PA0 with a 480-cycle sample time .
-3. **DMA2 Stream 0** copies each result into a 120-entry circular buffer. 
-4. When either half of the buffer fills, the DMA raises an interrupt and HAL calls the half-complete or complete callback.
-5. **The callback** averages 60 samples, converts to resistance, maps to darkness, splits into three stages, and writes TIM3 CCR1 to CCR3.
-6. **TIM3** generates three PWM waveforms continuously. 
+1. **TIM2** overflows every 833 µs. Each update event drives TRGO, which starts one ADC conversion in hardware.
+2. **ADC1** converts PA0 with a 480-cycle sample time.
+3. **DMA2 Stream 0** copies each result into a 120-entry circular buffer.
+4. When either half of the buffer fills, the DMA raises an interrupt. The ISR records a timestamp and sends a task notification; it does no processing.
+5. **The acquire task** averages the 60 samples of the completed half and puts the mean on the sample queue.
+6. **The control task** converts the mean to resistance, maps it to darkness, writes TIM3 CCR1 and publishes the new state to a mailbox.
+7. **The telemetry task** wakes every 500 ms, reads the mailbox and prints one line on USART2.
+8. **TIM3** generates the PWM waveform continuously. The idle task sleeps in `__WFI()`.
+
+### Tasks
+
+| Task | Priority | Runs when | Why this priority |
+|:-|:-|:-|:-|
+| acquire | 3 | DMA interrupt notifies it (every 50 ms) | Must read the half-buffer before the DMA overwrites it |
+| control | 2 | A sample arrives on the queue | Sets the LED; must not be delayed by printing |
+| telemetry | 1 | Periodic, 500 ms | UART output is slow and not time-critical |
+| idle | 0 | Nothing else is ready | Sleeps the core |
+
+### Thread safety
+
+| Shared item | Used by | Protection |
+|:-|:-|:-|
+| ADC DMA buffer | DMA (write), acquire task (read) | Task reads only the half the DMA is not filling; a late read is detected and discarded |
+| Window means | acquire → control | Queue (copied by value) |
+| System state | control → telemetry | Length-1 queue used as a mailbox: `xQueueOverwrite` / `xQueuePeek` |
+| USART2 and print buffer | control (self-test report), telemetry | Mutex with priority inheritance |
+| ADC channel, DAC, TIM3 CCR1 | control only | Single owner, no lock needed |
+
+All kernel objects are statically allocated; there is no heap.
 
 ### Brightness mapping
 
@@ -85,11 +125,11 @@ $$d = \frac{\ln R - \ln R_{bright}}{\ln R_{dark} - \ln R_{bright}}$$
 
 This value was clamped betwene 0 and 1
 
-Darkness is converted to stage to stage $k = 0, 1, 2$:
+Darkness sets the LED duty directly:
 
-$$s_k = (3d - k,\ 0,\ 1), \qquad \text{CCR}_{k+1} = 65535 \cdot s_k$$
+$$\text{CCR}_1 = 65535 \cdot d$$
 
-Calibration: $R_{bright}$ = 2000 Ω, $R_{dark}$ = 8000 Ω.
+Calibration: $R_{bright}$ = 2000 Ω, $R_{dark}$ = 80000 Ω (`Core/Inc/app_config.h`).
 
 ## Design Decisions
 
@@ -102,7 +142,9 @@ Calibration: $R_{bright}$ = 2000 Ω, $R_{dark}$ = 8000 Ω.
 | Buffer | 120 samples, two halves | 20 Hz update rate. CPU reads the half DMA, other half is being written to.|
 | PWM frequency | 1373 Hz | Arbitrary |
 | Filtering | 60-sample average only | Average sample reduces jitter in PWM|
-| LED color order | Red, Yellow, Green | Based on what humans best see in different levels of light |
+| Kernel tick | 1 kHz | Shared with the HAL tick on SysTick |
+| ADC DMA interrupt priority | 5 | Highest priority allowed to call FreeRTOS `FromISR` functions |
+| NVIC priority grouping | Group 4 | Required by the FreeRTOS Cortex-M port (was group 0) |
 
 ## Register Trace
 
@@ -159,22 +201,22 @@ TIM2 paces the ADC at 1.2 kHz:
 
 ### TIM3 (LED PWM)
 
-TIM3 drives the three LEDs with 1373 Hz, 16-bit PWM.
+TIM3 drives the LED with 1373 Hz, 16-bit PWM. Only channel 1 is used in the FreeRTOS version.
 
 | CubeMX setting | Value | Register.field = value |
 |:-|:-|:-|
 | Prescaler | 0 | TIM3_PSC = 0 |
 | Counter Period | 65535 | TIM3_ARR = 0xFFFF |
 | Auto-reload preload | Enable | TIM3_CR1.ARPE = 1 |
-| PWM Mode | PWM mode 1 | TIM3_CCMR1.OC1M/OC2M = 110, TIM3_CCMR2.OC3M = 110 |
-| Output compare preload | Enable | OC1PE/OC2PE/OC3PE = 1 |
-| Polarity | High | TIM3_CCER.CCxP = 0 |
-| Output enable | (at start) | TIM3_CCER.CCxE = 1 |
-| Pins | AF2 | GPIOA_AFRL.AFRL6/7 = 0010, GPIOB_AFRL.AFRL0 = 0010 |
+| PWM Mode | PWM mode 1 | TIM3_CCMR1.OC1M = 110 |
+| Output compare preload | Enable | OC1PE = 1 |
+| Polarity | High | TIM3_CCER.CC1P = 0 |
+| Output enable | (at start) | TIM3_CCER.CC1E = 1 |
+| Pin | AF2 | GPIOA_AFRL.AFRL6 = 0010 |
 
 ### DAC (self-test)
 
-The DAC drives known voltages onto PA4 for the loopback self-test and is only used when `ENABLE_DAC_SELFTEST` is 1.
+The DAC drives known voltages onto PA4 for the loopback self-test, which runs once at boot when `ENABLE_DAC_SELFTEST` is 1.
 
 | CubeMX setting | Value | Register.field = value |
 |:-|:-|:-|
@@ -187,7 +229,7 @@ The DAC drives known voltages onto PA4 for the loopback self-test and is only us
 
 ### DAC self-test
 
-With `ENABLE_DAC_SELFTEST = 1`, ADC1 reads channel 4 (PA4). Each DMA callback averages 60 samples of the code written by the previous callback, compares, and writes the next code. Because the DAC and ADC share VREF+, the expected ADC code equals the DAC code.
+With `ENABLE_DAC_SELFTEST = 1`, the control task switches ADC1 to channel 4 (PA4) at boot, steps the DAC through nine codes, and for each one discards a window and compares the mean of the next window with the code written. It then prints the table on USART2, switches back to the sensor on channel 0 and starts normal operation. Because the DAC and ADC share VREF+, the expected ADC code equals the DAC code.
 
  With the output buffer enabled, the DAC only swings from 0.2 V to $V_{DDA} - 0.2$ V (datasheet Table 85), about codes 248 to 3848, so codes near the rails are excluded.
 
@@ -202,7 +244,7 @@ With `ENABLE_DAC_SELFTEST = 1`, ADC1 reads channel 4 (PA4). Each DMA callback av
 
 $$\text{tol}(n) = \lceil 21.4 + 0.005\,n \rceil\ \text{LSB}$$
 
-**Results.**
+**Results** (measured with the bare-metal version; to be repeated with the FreeRTOS version).
 
 | DAC code | ADC measured | Error (LSB) | Tolerance (LSB) | Pass |
 |:-|:-|:-|:-|:-|
@@ -226,19 +268,42 @@ In a CubeMX project, which USER CODE block a line goes in decides when it runs r
 
 ## Build and Run
 
-1. Open the project in STM32CubeIDE.
-2. In `main.c`, set `ENABLE_DAC_SELFTEST` to `0` for normal operation or `1` for the self-test.
-3. Set `R_BRIGHT_OHMS` and `R_DARK_OHMS` to your calibration values.
-4. Build and flash. With the self-test enabled, inspect `st_results` and `st_pass` in Live Expressions.
+1. In `nightlight/Core/Inc/app_config.h`, set `R_BRIGHT_OHMS` and `R_DARK_OHMS` to your calibration values, and `ENABLE_DAC_SELFTEST` to `1` to run the self-test at boot or `0` to skip it.
+2. Build and flash, either from STM32CubeIDE (open the `nightlight` project) or from the command line with `arm-none-eabi-gcc` and OpenOCD:
+
+   ```bash
+   cd nightlight
+   make
+   make flash
+   ```
+
+3. Open the ST-Link virtual COM port at 115200 8N1. The self-test table is printed once, then one status line every 500 ms:
+
+   ```
+   t=<ms> adc=<code> r=<ohm> dark=<%> duty=<ccr> n=<updates> lat_us=<min>/<mean>/<max> ovr=<n> drop=<n> stall=<n> st=<selftest> stk=<free stack words per task>
+   ```
+
+`nightlight.ioc` still describes the bare-metal configuration (no FreeRTOS, no USART2, three PWM channels, priority group 0). Do not regenerate code from it without updating it first.
 
 ## Repository Structure
 
 ```
 .
-├── Core/              CubeMX-generated sources; application code in main.c USER CODE blocks
-├── Drivers/           HAL and CMSIS
-├── docs/              Photos, schematic, plots, architecture diagram, demo video
-├── characterization/  TODO: raw data and plotting script
-├── nightlight.ioc     CubeMX configuration
-└── README.md
+├── nightlight/
+│   ├── Core/          CubeMX-generated startup code plus the application:
+│   │                    app.c          kernel objects and task creation
+│   │                    acquire.c      DMA callbacks and acquire task
+│   │                    control.c      control task
+│   │                    telemetry.c    telemetry task
+│   │                    light_model.c  ADC code → resistance → darkness → duty
+│   │                    selftest.c     DAC loopback self-test
+│   │                    log.c          mutex-guarded UART printf
+│   │                    rtos_hooks.c   idle and stack-overflow hooks
+│   ├── Drivers/       HAL and CMSIS
+│   ├── Middlewares/   FreeRTOS kernel V10.3.1
+│   ├── Makefile       Command-line build
+│   └── nightlight.ioc CubeMX configuration (bare-metal version)
+├── calibration/       Raw data and plotting script
+├── docs/              Schematic, plots, architecture diagram, demo video
+└── README.MD
 ```
