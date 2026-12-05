@@ -1,0 +1,32 @@
+#ifndef APP_CONFIG_H
+#define APP_CONFIG_H
+
+#define R_DIV_OHMS            15000.0f
+#define R_BRIGHT_OHMS         2000.0f
+#define R_DARK_OHMS           80000.0f
+
+#define ADC_BUFFER_LEN        120U
+#define ADC_WINDOW_LEN        (ADC_BUFFER_LEN / 2U)
+#define ADC_FULL_SCALE        4096U
+#define ADC_CHANNEL_SENSOR    ADC_CHANNEL_0
+#define ADC_CHANNEL_LOOPBACK  ADC_CHANNEL_4
+#define ADC_IRQ_PRIORITY      configLIBRARY_MAX_SYSCALL_INTERRUPT_PRIORITY
+
+#define PWM_MAX               65535U
+
+#define ENABLE_DAC_SELFTEST   1
+
+#define TASK_PRIO_ACQUIRE     3U
+#define TASK_PRIO_CONTROL     2U
+#define TASK_PRIO_TELEMETRY   1U
+
+#define TASK_STACK_ACQUIRE    256U
+#define TASK_STACK_CONTROL    512U
+#define TASK_STACK_TELEMETRY  512U
+
+#define SAMPLE_QUEUE_LEN      4U
+#define SAMPLE_TIMEOUT_MS     250U
+#define TELEMETRY_PERIOD_MS   500U
+#define STATE_STALE_MS        200U
+
+#endif
